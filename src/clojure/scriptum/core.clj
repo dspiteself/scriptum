@@ -1812,7 +1812,14 @@
   counts roots, as ES's `_count` does. MUST plus FILTER keeps the query's own
   score, so score-ordered pages are unaffected, and a continuation compares
   this output on both sides. A reader with no children gets the query
-  unchanged — the same object."
+  unchanged — the same object.
+
+  SO DOES A QUERY THAT RETURNS ONLY ROOTS BY ITSELF, as a top-level nested
+  query does, or a bool requiring one: `NestedQuery/matchesOnlyRoots` proves
+  it, conservatively. The filter would change neither its hits nor their
+  scores, only the cost, and on a nested query the cost was most of the
+  search: warm, over 200k roots with 10 children each, 9.3 ms filtered against
+  1.1 ms not. A continuation then records the caller's query itself."
   [^DirectoryReader reader query]
   (let [q (cond
             (instance? org.apache.lucene.search.Query query)
@@ -1838,7 +1845,8 @@
                                  " — pass :all, {:term [field value]}, a string, "
                                  "or a Lucene Query")
                             {:query query})))]
-    (if (nested-reader? reader)
+    (if (and (nested-reader? reader)
+             (not (NestedQuery/matchesOnlyRoots q)))
       (-> (BooleanQuery$Builder.)
           (.add ^Query q BooleanClause$Occur/MUST)
           (.add roots-query BooleanClause$Occur/FILTER)
@@ -2252,7 +2260,8 @@
   checked on resume.
 
   On an index holding nested documents the candidates are ROOTS only, as in
-  `search`; the continuation's query then carries the root filter.
+  `search`; the continuation's query then carries the root filter, unless the
+  query returns only roots by itself, as a nested query does.
 
   A query requesting inner hits is REFUSED rather than paged without them.
   Candidates come back with no children, so the request could only be

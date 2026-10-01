@@ -26,9 +26,10 @@
             KeywordField LongField StoredField StringField TextField]
            [org.apache.lucene.index IndexOptions IndexReader IndexableField LeafReader
             LeafReaderContext PostingsEnum Term Terms TermsEnum]
-           [org.apache.lucene.search BooleanClause$Occur BooleanQuery$Builder BoostQuery
-            ConstantScoreQuery DisjunctionMaxQuery DocIdSetIterator IndexOrDocValuesQuery
-            IndexSearcher MatchAllDocsQuery Query TermQuery]
+           [org.apache.lucene.search BooleanClause BooleanClause$Occur BooleanQuery
+            BooleanQuery$Builder BoostQuery ConstantScoreQuery DisjunctionMaxQuery
+            DocIdSetIterator IndexOrDocValuesQuery IndexSearcher MatchAllDocsQuery Query
+            TermQuery]
            [org.apache.lucene.search.join CheckJoinIndex ParentChildrenBlockJoinQuery
             ScoreMode ToChildBlockJoinQuery ToParentBlockJoinQuery]
            [org.apache.lucene.util BitSet Bits BytesRef]
@@ -2845,3 +2846,301 @@
                                 (sc/search-store-snapshot snap :all {:sort [{:field "long"
                                                                              :type :int}]})))))
       (finally (sc/close! w)))))
+
+;; =============================================================================
+;; The root filter, and where it is skipped
+;; =============================================================================
+
+(defn- talk
+  "Root `id` with a `body` and a `rank` of its own and, unless `comments` is
+  nil, one :comments child per [body & reply-bodies], each with its :replies.
+  Varied text gives varied scores at every level, so order is exercised."
+  [[id body rank comments]]
+  (cond-> {:id {:value id :type :string}
+           :body {:value body :type :text}
+           :rank {:value rank :type :int}}
+    comments
+    (assoc :comments
+           {:type :nested
+            :value (vec (for [[comment-body & replies] comments]
+                          {:body {:value comment-body :type :text}
+                           :replies {:type :nested
+                                     :value (vec (for [r replies]
+                                                   {:body {:value r :type :text}}))}}))})))
+
+(def ^:private seed-talks
+  "Two roots without children among four with, so that a root-level condition
+  meets roots of both kinds, and three levels under the others."
+  [["k1" "hot news today" 3 [["hot take" "hot reply" "cold reply"] ["mild"]]]
+   ["k2" "cold news" 1 [["hot hot hot" "mild reply"] ["cold" "hot"]]]
+   ["k3" "hot" 4 [["cold comment"]]]
+   ["k4" "warm news" 2 [["hot and mild" "hot hot"]]]
+   ["k5" "hot hot news" 6 nil]
+   ["k6" "news" 5 nil]])
+
+(defn- filtered
+  "`q` as `search` ran EVERY query on an index holding nested documents before
+  it could skip the root filter: the reference a skipped filter must match."
+  ^Query [^Query q]
+  (-> (BooleanQuery$Builder.)
+      (.add q BooleanClause$Occur/MUST)
+      (.add ^Query sc/roots-query BooleanClause$Occur/FILTER)
+      (.build)))
+
+(defn- min-should
+  "`sc/bool-query` of `clauses`, at least `n` of whose :should clauses must
+  match."
+  ^Query [n clauses]
+  (let [builder (doto (BooleanQuery$Builder.) (.setMinimumNumberShouldMatch (int n)))]
+    (doseq [^BooleanClause clause (.clauses ^BooleanQuery (sc/bool-query clauses))]
+      (.add builder clause))
+    (.build builder)))
+
+(defn- nan-as-keyword
+  "`candidates` with a NaN :score, which `:order :doc-id` gives and which
+  equals nothing, itself included, shown as :nan so that they compare."
+  [candidates]
+  (mapv #(cond-> % (NaN? (:score %)) (assoc :score :nan)) candidates))
+
+(defn- non-roots
+  "How many documents that are not roots `q` matches, unfiltered."
+  [^IndexReader reader ^Query q]
+  (.count (IndexSearcher. reader) (sc/bool-query [[q :filter] [sc/roots-query :must-not]])))
+
+(deftest the-root-filter-is-skipped-only-where-it-changes-nothing
+  (let [s (store-at (under "store"))
+        c (under "cache")
+        w (sc/open-store-index s c "main")
+        hot-comment (sc/nested-query :comments (sc/text-query "comments.body" "hot"))
+        mild-comment (sc/nested-query :comments (sc/text-query "comments.body" "mild"))
+        hot-reply (sc/nested-query :comments.replies
+                                   (sc/text-query "comments.replies.body" "hot")
+                                   {:score-mode :sum})
+        root-hot (sc/text-query :body "hot")
+        root-news (sc/text-query :body "news")
+        ;; At top level, these match the comments themselves.
+        hot-comment-doc (sc/text-query "comments.body" "hot")
+        take-comment-doc (sc/text-query "comments.body" "take")
+        ;; Built in Java, joined to the comments: it matches comments.
+        reply-to-comment (NestedQuery. "comments.replies"
+                                       (sc/text-query "comments.replies.body" "hot")
+                                       ScoreMode/Avg "comments" nil)
+        ;; [label query skips-the-filter? matches-children-unfiltered?]
+        shapes
+        [["a nested query" hot-comment true false]
+         ["a nested query on a deeper path, joined to the roots" hot-reply true false]
+         ["a nested query inside a nested query"
+          (sc/nested-query :comments
+                           (sc/bool-query
+                            [[(sc/text-query "comments.body" "hot") :must]
+                             [(sc/nested-query :comments.replies
+                                               (sc/text-query "comments.replies.body" "hot"))
+                              :must]])
+                           {:score-mode :max})
+          true false]
+         ["a nested query with an inner one under :must-not"
+          (sc/nested-query :comments
+                           (sc/bool-query
+                            [[(sc/text-query "comments.body" "hot") :must]
+                             [(sc/nested-query :comments.replies
+                                               (sc/text-query "comments.replies.body" "cold"))
+                              :must-not]]))
+          true false]
+         ["score mode :none, every score 0"
+          (sc/nested-query :comments (sc/text-query "comments.body" "hot") {:score-mode :none})
+          true false]
+         ["bool: a nested :must beside a root :should"
+          (sc/bool-query [[hot-comment :must] [root-hot :should]]) true false]
+         ["bool: a nested :filter beside a root :must"
+          (sc/bool-query [[hot-comment :filter] [root-news :must]]) true false]
+         ["bool: a nested :must and a root :must-not"
+          (sc/bool-query [[hot-comment :must] [root-hot :must-not]]) true false]
+         ["bool: nothing but nested :should clauses"
+          (sc/bool-query [[hot-comment :should] [mild-comment :should] [hot-reply :should]])
+          true false]
+         ["bool: nested :should clauses that a minimum of 1 requires, beside a root :must"
+          (min-should 1 [[root-news :must] [hot-comment :should] [mild-comment :should]])
+          true false]
+         ["bool: a minimum of 2 over two nested :should clauses and a root one, so
+           every match has a nested one"
+          (min-should 2 [[hot-comment :should] [mild-comment :should] [root-hot :should]])
+          true false]
+         ["constant score around a nested query" (ConstantScoreQuery. hot-comment) true false]
+         ["boost around a nested query" (BoostQuery. hot-comment 3.0) true false]
+         ["dis-max over nested queries" (DisjunctionMaxQuery. [hot-comment hot-reply] 0.3)
+          true false]
+         ["the wrappers stacked"
+          (BoostQuery. (sc/bool-query
+                        [[(DisjunctionMaxQuery. [hot-comment (ConstantScoreQuery. mild-comment)]
+                                                0.5)
+                          :should]
+                         [(BoostQuery. hot-reply 0.5) :should]])
+                       2.0)
+          true false]
+         ["the root filter itself" sc/roots-query true false]
+         ["a query its caller filtered to the roots" (filtered root-hot) true false]
+
+         ["a root-level query" root-hot false false]
+         ["match-all" (MatchAllDocsQuery.) false true]
+         ["a child-level query" hot-comment-doc false true]
+         ["bool: a nested :should beside a root :must"
+          (sc/bool-query [[hot-comment :should] [root-news :must]]) false false]
+         ["bool: nothing but a nested :must-not, which matches nothing"
+          (sc/bool-query [[hot-comment :must-not]]) false false]
+         ["bool: a root :must and a nested :must-not"
+          (sc/bool-query [[root-news :must] [hot-comment :must-not]]) false false]
+         ["bool: a child-level :must and a nested :must-not"
+          (sc/bool-query [[take-comment-doc :must] [hot-comment :must-not]]) false true]
+         ["bool: a minimum of 1 over a nested :should and a root one"
+          (min-should 1 [[hot-comment :should] [root-hot :should]]) false false]
+         ["bool: a minimum of 2 over a nested :should and two others, which one
+           comment matches together"
+          (min-should 2 [[hot-comment :should]
+                         [(sc/multi-field-query [:body :comments.body] "hot") :should]
+                         [take-comment-doc :should]])
+          false true]
+         ["bool: a nested :should beside a child-level one"
+          (sc/bool-query [[hot-comment :should] [hot-comment-doc :should]]) false true]
+         ["constant score around a root-level query" (ConstantScoreQuery. root-hot) false false]
+         ["boost around a child-level query" (BoostQuery. hot-comment-doc 2.0) false true]
+         ["dis-max over a nested query and a child-level one"
+          (DisjunctionMaxQuery. [hot-comment hot-comment-doc] 0.2) false true]
+         ["a nested query explicitly joined to the comments" reply-to-comment false true]
+         ["boost around one" (BoostQuery. reply-to-comment 2.0) false true]
+         ["bool: one as a :must, beside a nested :should"
+          (sc/bool-query [[reply-to-comment :must] [hot-comment :should]]) false true]
+         ["Lucene's block join, to the roots"
+          (ToParentBlockJoinQuery. hot-comment-doc sc/roots-bitset ScoreMode/Max) false false]
+         ["Lucene's block join, to the comments"
+          (ToParentBlockJoinQuery. (sc/text-query "comments.replies.body" "hot")
+                                   (NestedQuery/parentFilter "comments") ScoreMode/Avg)
+          false true]
+         ["an empty bool" (.build (BooleanQuery$Builder.)) false false]]]
+    (try
+      (run! #(sc/add-doc w (talk %)) seed-talks)
+      (sc/commit! w)
+      (assert-writer-blocks-intact w)
+      (with-open [snap (sc/open-store-snapshot s c (sc/snapshot-address w))]
+        (let [reader (:reader snap)]
+          (doseq [[label q skips? children?] shapes
+                  :let [reference (filtered q)
+                        hits (sc/search w q {:limit 100})]]
+            (testing label
+              (is (= skips? (NestedQuery/matchesOnlyRoots q)))
+              (is (= children? (pos? (non-roots reader q)))
+                  "unfiltered, it matches children: precondition for the filter mattering,
+                   and for a skipped one, the proof checked against the data")
+              (when skips?
+                (is (<= 2 (count hits)) "precondition: enough hits to page"))
+              (testing "the same hits, scores and order as with the filter"
+                (doseq [opts [{:limit 100}
+                              {:limit 2}
+                              {:limit 100 :sort [{:field :rank :type :int :order :desc} :score]}]]
+                  (is (= (sc/search w reference opts) (sc/search w q opts)) (pr-str opts))
+                  (is (= (sc/search-store-snapshot snap reference opts)
+                         (sc/search-store-snapshot snap q opts))
+                      (pr-str opts)))
+                (is (= (sc/count-store-snapshot snap reference) (sc/count-store-snapshot snap q)))
+                (doseq [order [:score :doc-id]
+                        :let [pages #(update (page-through snap (constantly %)
+                                                           {:page-size 2 :order order})
+                                             :candidates nan-as-keyword)]]
+                  (is (= (pages reference) (pages q)) (str order))))
+              (when-let [continuation (:continuation (sc/candidate-page snap q {:page-size 1}))]
+                (if skips?
+                  (is (identical? q (:query continuation)) "the caller's own query")
+                  (is (= reference (:query continuation)) "the query, filtered")))))
+          (testing "a bool requiring more :should clauses than it has matches
+                    nothing, so it returns only roots whatever its clauses are"
+            (let [q (min-should 2 [[hot-comment-doc :should]])]
+              (is (NestedQuery/matchesOnlyRoots q))
+              (is (zero? (.count (IndexSearcher. ^IndexReader reader) q)))
+              (is (= [] (sc/search w q)))))
+          (testing "an empty dis-max proves nothing either"
+            (is (not (NestedQuery/matchesOnlyRoots (DisjunctionMaxQuery. [] 0.0)))))
+          (testing "the public query forms stay filtered: none returns only roots by itself"
+            (doseq [[q expected] [[:all ["k1" "k2" "k3" "k4" "k5" "k6"]]
+                                  [{:term [:body "news"]} ["k1" "k2" "k4" "k5" "k6"]]
+                                  ["hot" ["k1" "k3" "k5"]]]]
+              (testing (pr-str q)
+                (is (= expected (search-ids w q)))
+                (is (= expected (ids (sc/search-store-snapshot snap q {:limit 100}))))
+                (let [page (sc/candidate-page snap q {:page-size 1})
+                      clauses (.clauses ^BooleanQuery (:query (:continuation page)))]
+                  (is (= [BooleanClause$Occur/MUST BooleanClause$Occur/FILTER]
+                         (mapv #(.occur ^BooleanClause %) clauses)))
+                  (is (identical? sc/roots-query (.query ^BooleanClause (second clauses)))))))
+            (is (= (filtered (TermQuery. (Term. "body" "news")))
+                   (:query (:continuation (sc/candidate-page snap {:term [:body "news"]}
+                                                             {:page-size 1}))))))
+          (testing "inner hits come back the same"
+            (let [q (sc/nested-query :comments (sc/text-query "comments.body" "hot")
+                                     {:inner-hits {:size 5}})
+                  results (sc/search w q {:limit 100})]
+              (is (every? #(seq (get-in % [:inner-hits "comments" :hits])) results))
+              (is (= (sc/search w (filtered q) {:limit 100}) results))
+              (is (= (sc/search-store-snapshot snap (filtered q) {:limit 100})
+                     (sc/search-store-snapshot snap q {:limit 100})))))))
+      (finally (sc/close! w)))))
+
+(deftest a-nested-query-pages-to-exhaustion-unfiltered
+  (testing "every continuation records the caller's query, rebuilt for each
+            page as a caller holding only the continuation does, and the pages
+            are the ones the filtered query gave"
+    (let [s (store-at (under "store"))
+          c (under "cache")
+          w (sc/open-store-index s c "main")
+          queries [["a nested query"
+                    #(sc/nested-query :comments (sc/text-query "comments.body" "hot"))]
+                   ["a nested query inside a nested query"
+                    #(sc/nested-query :comments
+                                      (sc/bool-query
+                                       [[(sc/text-query "comments.body" "hot") :must]
+                                        [(sc/nested-query :comments.replies
+                                                          (sc/text-query "comments.replies.body"
+                                                                         "hot"))
+                                         :must]])
+                                      {:score-mode :max})]
+                   ["a bool requiring a nested query"
+                    #(sc/bool-query [[(sc/nested-query :comments.replies
+                                                       (sc/text-query "comments.replies.body" "hot")
+                                                       {:score-mode :sum})
+                                      :must]
+                                     [(sc/text-query :body "news") :should]])]]]
+      (try
+        (run! #(sc/add-doc w (talk %)) seed-talks)
+        (sc/commit! w)
+        (with-open [snap (sc/open-store-snapshot s c (sc/snapshot-address w))]
+          (doseq [[label query-fn] queries
+                  order [:score :doc-id]
+                  :let [opts {:page-size 1 :order order :fields [:id]}]]
+            (testing (str label ", by " order)
+              (let [pages (loop [after nil
+                                 pages []]
+                            (let [q (query-fn)
+                                  page (sc/candidate-page snap q (assoc opts :after after))
+                                  continuation (:continuation page)
+                                  pages (conj pages page)]
+                              (when continuation
+                                (is (= q (:query continuation)))
+                                (is (not= (filtered q) (:query continuation))))
+                              (if (:exhausted? page)
+                                pages
+                                (recur continuation pages))))
+                    candidates (nan-as-keyword (into [] (mapcat :candidates) pages))
+                    reference (page-through snap #(filtered (query-fn)) opts)]
+                (is (<= 2 (count pages)) "precondition: more than one page")
+                (is (= (count pages) (count candidates)) "one candidate per page")
+                (is (= (nan-as-keyword (:candidates reference)) candidates))
+                (is (= (count candidates) (count (set (map #(get % "id") candidates))))
+                    "each root once"))))
+          (testing "a continuation that recorded the filtered query is refused
+                    rather than resumed: it belongs to another query"
+            (let [[_ query-fn] (first queries)
+                  q (query-fn)
+                  continuation (:continuation (sc/candidate-page snap q {:page-size 1}))
+                  recorded-filtered (assoc continuation :query (filtered q))]
+              (is (thrown-with-msg? ExceptionInfo #"does not belong"
+                                    (sc/candidate-page snap q {:page-size 1
+                                                               :after recorded-filtered}))))))
+        (finally (sc/close! w))))))

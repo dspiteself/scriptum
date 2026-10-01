@@ -394,6 +394,13 @@ a nested query must all hold for the same object:
   `nested-query` matches children but returns their roots, and a hit carries
   the root's stored fields. The children that matched come back only as
   [inner hits](#inner-hits), on request.
+- **The root filter.** Other queries are filtered to the roots, which costs
+  little for most of them. A query that already returns only roots runs
+  unfiltered: a top-level nested query, or a bool, boost, constant-score or
+  dis-max query that requires one (`NestedQuery/matchesOnlyRoots` has the
+  rule). On those the filter changed no hit and no score, and it cost several
+  times what the query did: a warm nested search over 200k roots with 10
+  children each took 9.3 ms with it and 1.1 ms without.
 - **Counting.** `num-docs` and `max-doc` count Lucene documents, children
   included, as ES's index stats do. To count roots, use
   `(sc/count-store-snapshot snap :all)`, or count `sc/roots-query` over any
