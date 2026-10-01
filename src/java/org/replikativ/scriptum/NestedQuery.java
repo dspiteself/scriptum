@@ -445,6 +445,80 @@ public final class NestedQuery extends Query {
     }
   }
 
+  /**
+   * Whether every document {@code query} matches is PROVABLY a root, so that filtering it to {@link
+   * #rootsQuery()} changes nothing: not which documents match, nor their scores, nor their order.
+   * scriptum.core's {@code search} adds that filter on an index holding nested documents only when
+   * this is false, because the filter is not free: on a nested query it can cost several times what
+   * the query does.
+   *
+   * <p>A PROOF, NEVER A GUESS. False means only that none was found, and costs no more than the
+   * filter. It holds for
+   *
+   * <ul>
+   *   <li>a nested query joined to the roots ({@link #getParentPath()} null): its block join
+   *       matches only documents of {@link #rootsFilter()}, which are {@link #rootsQuery()}'s
+   *       matches. One joined to a path matches that path's objects, which are children;
+   *   <li>{@link #rootsQuery()}, or a query equal to it;
+   *   <li>a boolean query with a MUST or FILTER clause it holds for, since every match matches that
+   *       clause. Or one each of whose matches must match a SHOULD clause it holds for: a match
+   *       matches at least m SHOULD clauses, m being the minimum number that should match, or 1 when
+   *       that is 0 and no clause is MUST or FILTER, so if fewer than m of them are unproven, one it
+   *       matches is proven. MUST_NOT clauses add no document. A boolean query without a positive
+   *       clause matches nothing and is not proven;
+   *   <li>a boost or constant-score query around one it holds for, and a dis-max query with
+   *       disjuncts that it holds for, all of them.
+   * </ul>
+   *
+   * <p>These are the types binding walks, whose matches follow from their clauses alone. Nothing
+   * else is proven, Lucene's {@code ToParentBlockJoinQuery} included: it does not show its parents
+   * filter, and joined to a path's objects it returns children.
+   */
+  public static boolean matchesOnlyRoots(Query query) {
+    if (query instanceof NestedQuery nested) {
+      return nested.parentPath == null;
+    }
+    if (ROOTS_QUERY.equals(query)) {
+      return true;
+    }
+    if (query instanceof BooleanQuery bool) {
+      boolean required = false;
+      int should = 0;
+      int unprovenShould = 0;
+      for (BooleanClause clause : bool.clauses()) {
+        switch (clause.occur()) {
+          case MUST, FILTER -> {
+            if (matchesOnlyRoots(clause.query())) {
+              return true;
+            }
+            required = true;
+          }
+          case SHOULD -> {
+            should++;
+            if (!matchesOnlyRoots(clause.query())) {
+              unprovenShould++;
+            }
+          }
+          case MUST_NOT -> {}
+        }
+      }
+      int minShould = bool.getMinimumNumberShouldMatch();
+      int mustMatch = required ? minShould : Math.max(1, minShould);
+      return should > 0 && unprovenShould < mustMatch;
+    }
+    if (query instanceof BoostQuery boost) {
+      return matchesOnlyRoots(boost.getQuery());
+    }
+    if (query instanceof ConstantScoreQuery constant) {
+      return matchesOnlyRoots(constant.getQuery());
+    }
+    if (query instanceof DisjunctionMaxQuery disMax) {
+      return !disMax.getDisjuncts().isEmpty()
+          && disMax.getDisjuncts().stream().allMatch(NestedQuery::matchesOnlyRoots);
+    }
+    return false;
+  }
+
   /** The children's path. */
   public String getPath() {
     return path;
