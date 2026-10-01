@@ -673,14 +673,18 @@
   it throws."
   (NestedQuery/rootsQuery))
 
-(def ^QueryBitSetProducer roots-bitset
-  "The parents filter of every root-level block join here.
+(def ^BitSetProducer roots-bitset
+  "The parents filter of every root-level block join here,
+  `NestedQuery/rootsFilter`. `NestedQuery/parentFilter` is the filter for the
+  documents on one path.
 
-  ONE SHARED INSTANCE, `NestedQuery/rootsFilter`, because `QueryBitSetProducer`
-  caches its bitset per segment core; a fresh producer per query would
-  recompute it on every search. `NestedQuery/parentFilter` is the filter for
-  the documents on one path, its bitsets cached per segment for every
-  instance alike."
+  CACHED PER SEGMENT, NOT PER READER. Lucene's `QueryBitSetProducer` caches per
+  segment core, and every fork, store snapshot and newly opened reader has
+  cores of its own over the same segments, so each paid for the same bitset on
+  its first nested query: 7-11 ms and 275 KB per fork over 2.2M documents.
+  These filters key a segment's bitsets by its id instead, and every reader of
+  the segment shares them until the last one closes; NestedQuery's `BITSETS`
+  says why that is sound."
   (NestedQuery/rootsFilter))
 
 (defn- block-delete-query
@@ -1656,12 +1660,13 @@
   match its :filter, as the child filter ToParentBlockJoinSortField takes.
 
   Without a :filter it is the path's `NestedQuery/parentFilter`, whose bitsets
-  are computed once per segment for every search. With one it is a FRESH
-  producer per search. Its cache is keyed by segment core and lives as long as
-  the producer, which is this search, so nothing accumulates however many
-  distinct filters callers send; the cost is the filter's bitset per segment
-  per search, about what running the filter costs. Sharing a producer per filter would need a
-  cache keyed by callers' queries, which grows without bound.
+  are computed once per segment for every search and every reader of the
+  segment. With one it is a FRESH producer per search. Its cache is keyed by
+  segment core and lives as long as the producer, which is this search, so
+  nothing accumulates however many distinct filters callers send; the cost is
+  the filter's bitset per segment per search, about what running the filter
+  costs. Sharing a producer per filter would need a cache keyed by callers'
+  queries, which grows without bound.
 
   The filter is a child-level query, as in `nested-query`: over the children's
   full field names, with nested queries inside it joined to the path's

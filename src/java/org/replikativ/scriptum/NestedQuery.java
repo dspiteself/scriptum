@@ -3,15 +3,17 @@ package org.replikativ.scriptum;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.WeakHashMap;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PostingsEnum;
+import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.index.TermsEnum;
@@ -28,12 +30,13 @@ import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.search.join.ParentChildrenBlockJoinQuery;
-import org.apache.lucene.search.join.QueryBitSetProducer;
 import org.apache.lucene.search.join.ScoreMode;
 import org.apache.lucene.search.join.ToChildBlockJoinQuery;
 import org.apache.lucene.search.join.ToParentBlockJoinQuery;
 import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
+import org.apache.lucene.util.StringHelper;
 
 /**
  * Elasticsearch's {@code nested} query over scriptum's block joins: matches the documents on
@@ -96,20 +99,43 @@ public final class NestedQuery extends Query {
           .add(new PrefixQuery(new Term(PATH_FIELD, "")), BooleanClause.Occur.MUST_NOT)
           .build();
 
-  private static final QueryBitSetProducer ROOTS_FILTER = new QueryBitSetProducer(ROOTS_QUERY);
+  /** The roots' parents filter: the documents on no path, {@link #ROOTS_QUERY}'s as a bitset. */
+  private static final PathFilter ROOTS_FILTER = new PathFilter(null);
 
   /**
-   * Per segment core, the documents on each path that has any there: the cache behind every {@link
-   * PathFilter}. ONE CACHE FOR ALL PRODUCERS, keyed by core rather than held by a producer per path.
-   * A shared {@code QueryBitSetProducer} per path needed a registry that grew with every distinct
-   * path a caller ever sent, sort paths and inner-hits paths included, and its weak per-core map let
-   * go of a closed segment's bitset only when that producer next ran. Here an entry goes when its
-   * core closes, the weak key covering a core that closed before its listener was added, and a path
-   * with no documents in a segment is never stored. So this holds the open segments' bitsets for
-   * the paths they have, and nothing for the rest.
+   * The parents bitsets of every open segment: its roots, and its documents on each path that has
+   * any there. The cache behind {@link #rootsFilter()} and every {@link #parentFilter(String)}.
+   *
+   * <p>KEYED BY SEGMENT, NOT BY READER CORE. Lucene caches per core, and every fork, store snapshot
+   * and newly opened reader opens cores of its own over the same immutable segments, so a cache per
+   * core computed the same bitsets again for each: measured over 2.2M documents, 7 to 11 ms on each
+   * fork's first nested query, and maxDoc/8 bytes of roots bitset per segment per open fork. Here
+   * a {@code SegmentReader}'s bitsets are keyed by its segment's id ({@code SegmentInfo.getId()},
+   * 16 random bytes given when the segment is written), and every reader of the segment shares one
+   * copy.
+   *
+   * <p>WHY EVERY READER OF A SEGMENT MAY SHARE THEM. They are computed over every document, deleted
+   * ones included, from the postings of {@link BranchIndexWriter#NESTED_PATH_FIELD}, and postings
+   * never change once a segment is written: deletes and doc-values updates are generations of
+   * their own. So the bitsets are a function of the segment alone, whatever its live documents on
+   * one branch or another. A fork shares the segment's files, a konserve blob and {@code
+   * addIndexes} of a Directory copy them byte for byte, id included, and Lucene opens a segment's
+   * files only when their headers carry its id.
+   *
+   * <p>ANY OTHER LEAF IS CACHED PER CORE, as Lucene would: a {@code FilterLeafReader} or {@code
+   * ParallelLeafReader} may change which documents and postings it shows, so it is never unwrapped
+   * to the segment beneath. A leaf without a core cache key is not cached at all.
+   *
+   * <p>AN ENTRY LIVES WHILE AN OPEN CORE USES IT. Each entry holds the cores that have read it, a
+   * core's closed listener takes that core out, and the entry goes with its last core. A path with
+   * no documents in a segment is never stored. So this holds the open segments' bitsets for the
+   * paths they have, once each, and nothing for the rest; {@link #cachedSegments()} and its
+   * siblings show it.
    */
-  private static final Map<IndexReader.CacheKey, Map<String, BitSet>> PATH_BITSETS =
-      Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Object, SegmentBitSets> BITSETS = new ConcurrentHashMap<>();
+
+  /** The key of the roots' bitset in a {@link SegmentBitSets}: the empty string, no valid path. */
+  private static final String ROOTS = "";
 
   private final String path;
   private final Query childQuery;
@@ -190,16 +216,19 @@ public final class NestedQuery extends Query {
 
   /**
    * The parents filter for the roots: one shared instance. scriptum.core's {@code roots-bitset}.
+   * Never null for a segment: one without nested documents is all roots. Its bitsets are shared by
+   * every reader of a segment; see {@link #BITSETS}.
    */
-  public static QueryBitSetProducer rootsFilter() {
+  public static BitSetProducer rootsFilter() {
     return ROOTS_FILTER;
   }
 
   /**
    * The parents filter for the documents on {@code parentPath}, or {@link #rootsFilter()} when it
    * is null. Equal for equal paths, so queries and sorts built on it are equal too. Whichever
-   * instance asks, a segment's bitset for a path is computed once and dropped when the segment's
-   * core closes.
+   * instance asks, and through whichever reader of the segment, a segment's bitset for a path is
+   * computed once, and dropped when the last core reading the segment closes. Null for a segment
+   * with no document on the path.
    *
    * @throws IllegalArgumentException if {@code parentPath} is malformed
    */
@@ -208,9 +237,44 @@ public final class NestedQuery extends Query {
   }
 
   /**
-   * The documents on one path, the parents filter of a join to that path's objects; see {@link
-   * #PATH_BITSETS} for where its bitsets live. Like a {@code QueryBitSetProducer}, it reads every
-   * document, deleted ones included, so a block's range stays its own until a merge drops it.
+   * DIAGNOSTICS: how many entries {@link #BITSETS} holds now, one per segment that an open reader
+   * has asked for a parents bitset, plus one per core of such a leaf that is not a {@code
+   * SegmentReader}. Back where it was once every reader opened since is closed.
+   */
+  public static int cachedSegments() {
+    return BITSETS.size();
+  }
+
+  /**
+   * DIAGNOSTICS: the ids of the segments whose parents bitsets are cached now, as Lucene's {@code
+   * StringHelper.idToString} writes a {@code SegmentInfo} id.
+   */
+  public static Set<String> cachedSegmentIds() {
+    Set<String> ids = new HashSet<>();
+    for (Object key : BITSETS.keySet()) {
+      if (key instanceof BytesRef id) {
+        ids.add(StringHelper.idToString(BytesRef.deepCopyOf(id).bytes));
+      }
+    }
+    return ids;
+  }
+
+  /** DIAGNOSTICS: the heap the cached parents bitsets take, by their {@code ramBytesUsed}. */
+  public static long cachedBitSetBytes() {
+    long bytes = 0;
+    for (SegmentBitSets entry : BITSETS.values()) {
+      for (BitSet bits : entry.byPath.values()) {
+        bytes += bits.ramBytesUsed();
+      }
+    }
+    return bytes;
+  }
+
+  /**
+   * The documents on one path, or on none, the roots, when it is null: the parents filter of a join
+   * to that level. Its bitsets live in {@link #BITSETS}. Like a {@code QueryBitSetProducer}, it
+   * reads every document, deleted ones included, so a block's range stays its own until a merge
+   * drops it.
    */
   private static final class PathFilter implements BitSetProducer {
     private final String path;
@@ -222,69 +286,131 @@ public final class NestedQuery extends Query {
     @Override
     public BitSet getBitSet(LeafReaderContext context) throws IOException {
       LeafReader reader = context.reader();
-      IndexReader.CacheHelper core = reader.getCoreCacheHelper();
-      Map<String, BitSet> cached = core == null ? null : PATH_BITSETS.get(core.getKey());
-      BitSet bits = cached == null ? null : cached.get(path);
+      SegmentBitSets cached = SegmentBitSets.of(reader);
+      String key = path == null ? ROOTS : path;
+      BitSet bits = cached == null ? null : cached.byPath.get(key);
       if (bits == null) {
-        bits = documentsOn(reader);
-        if (bits != null && core != null) {
-          BitSet raced = cacheOf(core).putIfAbsent(path, bits);
+        bits = path == null ? rootsOf(reader) : documentsOn(reader, path);
+        if (bits != null && cached != null) {
+          BitSet raced = cached.byPath.putIfAbsent(key, bits);
           bits = raced == null ? bits : raced;
         }
       }
       return bits;
     }
 
-    /** null when no document in {@code reader} is on the path, the cheap case left uncached. */
-    private BitSet documentsOn(LeafReader reader) throws IOException {
-      Terms terms = reader.terms(PATH_FIELD);
-      if (terms == null) {
-        return null;
-      }
-      TermsEnum termsEnum = terms.iterator();
-      if (!termsEnum.seekExact(new BytesRef(path))) {
-        return null;
-      }
-      return BitSet.of(termsEnum.postings(null, PostingsEnum.NONE), reader.maxDoc());
-    }
-
-    /**
-     * {@code core}'s map of paths to bitsets, made on first use. The closed listener is added
-     * OUTSIDE the cache's lock: a core runs its listeners under the lock of its listener set, and
-     * the listener takes the cache's lock, so adding it inside would let a closing core deadlock
-     * against a search.
-     */
-    private static Map<String, BitSet> cacheOf(IndexReader.CacheHelper core) {
-      IndexReader.CacheKey key = core.getKey();
-      Map<String, BitSet> cache;
-      boolean made = false;
-      synchronized (PATH_BITSETS) {
-        cache = PATH_BITSETS.get(key);
-        if (cache == null) {
-          cache = new ConcurrentHashMap<>();
-          PATH_BITSETS.put(key, cache);
-          made = true;
-        }
-      }
-      if (made) {
-        core.addClosedListener(PATH_BITSETS::remove);
-      }
-      return cache;
-    }
-
     @Override
     public boolean equals(Object other) {
-      return other instanceof PathFilter that && path.equals(that.path);
+      return other instanceof PathFilter that && Objects.equals(path, that.path);
     }
 
     @Override
     public int hashCode() {
-      return 31 * PathFilter.class.hashCode() + path.hashCode();
+      return 31 * PathFilter.class.hashCode() + Objects.hashCode(path);
     }
 
     @Override
     public String toString() {
-      return "PathFilter(" + PATH_FIELD + ":" + path + ")";
+      return "PathFilter(" + PATH_FIELD + ":" + (path == null ? "<roots>" : path) + ")";
+    }
+  }
+
+  /**
+   * The documents of {@code reader} on no path, as {@link #rootsQuery()} finds them: the complement
+   * of every {@link BranchIndexWriter#NESTED_PATH_FIELD} term's postings, so all of a segment
+   * without the field.
+   */
+  private static BitSet rootsOf(LeafReader reader) throws IOException {
+    int maxDoc = reader.maxDoc();
+    FixedBitSet roots = new FixedBitSet(maxDoc);
+    Terms terms = reader.terms(PATH_FIELD);
+    if (terms != null) {
+      TermsEnum termsEnum = terms.iterator();
+      PostingsEnum postings = null;
+      while (termsEnum.next() != null) {
+        postings = termsEnum.postings(postings, PostingsEnum.NONE);
+        roots.or(postings);
+      }
+    }
+    roots.flip(0, maxDoc);
+    return roots;
+  }
+
+  /**
+   * The documents of {@code reader} on {@code path}; null when it has none, the cheap case left
+   * uncached.
+   */
+  private static BitSet documentsOn(LeafReader reader, String path) throws IOException {
+    Terms terms = reader.terms(PATH_FIELD);
+    if (terms == null) {
+      return null;
+    }
+    TermsEnum termsEnum = terms.iterator();
+    if (!termsEnum.seekExact(new BytesRef(path))) {
+      return null;
+    }
+    return BitSet.of(termsEnum.postings(null, PostingsEnum.NONE), reader.maxDoc());
+  }
+
+  /** One {@link #BITSETS} entry: a segment's parents bitsets, and the open cores that use them. */
+  private static final class SegmentBitSets {
+    /** By path, the roots' under {@link #ROOTS}. */
+    final Map<String, BitSet> byPath = new ConcurrentHashMap<>();
+
+    /** By identity, as a CacheKey compares. Changed only under the {@link #BITSETS} lock. */
+    final Set<IndexReader.CacheKey> cores = ConcurrentHashMap.newKeySet();
+
+    /**
+     * The entry {@code reader}'s bitsets live in, joined by its core on first use; null when they
+     * cannot be cached, because the reader has no core cache key or is already closed.
+     *
+     * <p>THE READER IS HELD OPEN WHILE ITS CORE JOINS, so that the core cannot close before its
+     * closed listener is in place: a core runs only the listeners it has when it closes, and one
+     * added later never runs, which would keep the entry, and its bitsets, for good. The listener
+     * is added OUTSIDE the cache's lock: a core runs its listeners under the lock of its listener
+     * set, and the listener takes the cache's lock, so adding it inside would let a closing core
+     * deadlock against a search.
+     */
+    static SegmentBitSets of(LeafReader reader) throws IOException {
+      IndexReader.CacheHelper core = reader.getCoreCacheHelper();
+      if (core == null) {
+        return null;
+      }
+      IndexReader.CacheKey coreKey = core.getKey();
+      Object key =
+          reader instanceof SegmentReader segment
+              ? new BytesRef(segment.getSegmentInfo().info.getId())
+              : coreKey;
+      SegmentBitSets entry = BITSETS.get(key);
+      if (entry != null && entry.cores.contains(coreKey)) {
+        return entry;
+      }
+      if (!reader.tryIncRef()) {
+        return null;
+      }
+      try {
+        boolean joined;
+        synchronized (BITSETS) {
+          entry = BITSETS.computeIfAbsent(key, k -> new SegmentBitSets());
+          joined = entry.cores.add(coreKey);
+        }
+        if (joined) {
+          core.addClosedListener(closed -> release(key, closed));
+        }
+        return entry;
+      } finally {
+        reader.decRef();
+      }
+    }
+
+    /** Takes closed {@code core} out of {@code key}'s entry, and the entry out when it was last. */
+    private static void release(Object key, IndexReader.CacheKey core) {
+      synchronized (BITSETS) {
+        SegmentBitSets entry = BITSETS.get(key);
+        if (entry != null && entry.cores.remove(core) && entry.cores.isEmpty()) {
+          BITSETS.remove(key);
+        }
+      }
     }
   }
 
