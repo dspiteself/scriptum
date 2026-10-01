@@ -407,10 +407,13 @@ a nested query must all hold for the same object:
   reader: `(.count (IndexSearcher. reader) sc/roots-query)`. `search` stops at
   its `:limit`, so `(count (sc/search writer :all))` does not count roots.
   `sc/roots-bitset` is the matching parents filter for your own block-join
-  queries; share that one instance, since it caches per segment.
-  `NestedQuery/parentFilter` gives the filter for the objects on one path;
-  any instance of it reuses the bitsets cached for that path, until their
-  segment closes.
+  queries, and `NestedQuery/parentFilter` gives the filter for the objects on
+  one path. Both are `BitSetProducer`s. Their bitsets are cached per segment,
+  not per reader: every fork, store snapshot and reader of a segment shares
+  one copy, until the last of them closes. So a fork's first nested query
+  costs about what a warm one does: over 2.2M documents, 1.6 ms against 1.2 ms
+  warm, where each fork used to build its own roots bitset (275 KB) in 7 to 11
+  ms more.
 - **Deletes and updates act on whole blocks.** Once an index holds nested
   documents, `delete-docs`, `delete-query` and `update-doc` match roots only,
   and each matched root takes its children with it, at every level. A delete
@@ -600,8 +603,9 @@ the field's values on its children:
   `:max-children`, `:missing 0`), and sorting by ascending score. A deep
   `:path` without per-level filters reads all of its objects under each root.
 - A sort without `:filter` shares one cached bitset of the path's children per
-  segment. A sort with a `:filter` computes the filter's bitset per segment on
-  each search, and keeps nothing once the search returns.
+  segment, across every reader of it. A sort with a `:filter` computes the
+  filter's bitset per segment on each search, and keeps nothing once the
+  search returns.
 
 ### Time Travel
 
@@ -773,7 +777,11 @@ nested query, joined to the roots; nested queries inside `childQuery` are bound
 to `comments` as it is built. `NestedQuery.rootsQuery()`,
 `NestedQuery.rootsFilter()` and `NestedQuery.parentFilter(path)` are the root
 query and the parents filters, which share their per-segment bitsets across
-every use. To sort roots by a nested field, give Lucene's
+every use and every reader of the segment. A segment reader wrapped, under a
+`FilterDirectoryReader` say, is not unwrapped: it may show its segment
+differently, so it gets bitsets of its own.
+`NestedQuery.cachedSegments()`, `cachedSegmentIds()` and `cachedBitSetBytes()`
+show what is cached. To sort roots by a nested field, give Lucene's
 `ToParentBlockJoinSortField` `rootsFilter()` as its parents filter and
 `parentFilter(path)` as its child filter. Its fourth argument, `order`, is
 not a direction: `true` takes the children's maximum and `false` their

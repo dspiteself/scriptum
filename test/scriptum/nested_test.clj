@@ -22,17 +22,21 @@
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]
            [java.time Instant]
+           [java.util.concurrent ConcurrentHashMap]
            [org.apache.lucene.document Document Field Field$Store FieldType IntField
             KeywordField LongField StoredField StringField TextField]
-           [org.apache.lucene.index IndexOptions IndexReader IndexableField LeafReader
-            LeafReaderContext PostingsEnum Term Terms TermsEnum]
+           [org.apache.lucene.index ExitableDirectoryReader FilterLeafReader IndexOptions
+            IndexReader IndexableField LeafReader LeafReaderContext PostingsEnum QueryTimeout
+            SegmentReader Term Terms TermsEnum]
            [org.apache.lucene.search BooleanClause BooleanClause$Occur BooleanQuery
             BooleanQuery$Builder BoostQuery ConstantScoreQuery DisjunctionMaxQuery
             DocIdSetIterator IndexOrDocValuesQuery IndexSearcher MatchAllDocsQuery Query
             TermQuery]
-           [org.apache.lucene.search.join CheckJoinIndex ParentChildrenBlockJoinQuery
-            ScoreMode ToChildBlockJoinQuery ToParentBlockJoinQuery]
-           [org.apache.lucene.util BitSet Bits BytesRef]
+           [org.apache.lucene.search.join BitSetProducer CheckJoinIndex
+            ParentChildrenBlockJoinQuery QueryBitSetProducer ScoreMode ToChildBlockJoinQuery
+            ToParentBlockJoinQuery]
+           [org.apache.lucene.store AlreadyClosedException]
+           [org.apache.lucene.util BitSet Bits BytesRef StringHelper]
            [org.replikativ.scriptum BranchIndexWriter NestedQuery]))
 
 (def ^:dynamic *root* nil)
@@ -1538,34 +1542,41 @@
             (is (= 2 (.count searcher (replies-by "bob"))) "IndexSearcher rewrites it first")))
         (finally (sc/close! w))))))
 
+(defn- segment-id
+  "The id of `ctx`'s segment, as `NestedQuery/cachedSegmentIds` writes it."
+  ^String [^LeafReaderContext ctx]
+  (StringHelper/idToString (.getId (.-info (.getSegmentInfo ^SegmentReader (.reader ctx))))))
+
 (deftest path-bitsets-are-cached-per-segment-until-it-closes
   (testing "REGRESSION, unbounded memory: one QueryBitSetProducer per path, in
             a static registry, kept every path any caller ever sent, and each
             kept a closed segment's bitset until its path was used again"
     (let [w (sc/create-index (under "idx") "main")
-          ^java.util.Map cache (.get (doto (.getDeclaredField NestedQuery "PATH_BITSETS")
-                                       (.setAccessible true))
-                                     nil)
-          core (try
-                 (seed-threads! w seed-threads)
-                 (sc/commit! w)
-                 (with-open [r (sc/snapshot w)]
-                   (let [leaves (.leaves r)
-                         ^LeafReaderContext ctx (first leaves)
-                         filter-bits #(.getBitSet (NestedQuery/parentFilter %) ctx)
-                         ^BitSet comments (filter-bits "comments")
-                         core (.getKey (.getCoreCacheHelper (.reader ctx)))]
-                     (is (= 1 (count leaves)) "precondition: one segment")
-                     (is (= 6 (.cardinality comments)) "t1 2, t2 2, t3 1, t4 1")
-                     (is (identical? comments (filter-bits "comments"))
-                         "computed once, whichever instance asks")
-                     (is (every? nil? (map #(filter-bits (str "nosuch" %)) (range 100))))
-                     (is (= #{"comments"} (set (keys (.get cache core))))
-                         "a path with no documents in the segment is not kept")
-                     (is (= ["t1" "t2"] (search-ids w (replies-by "bob"))))
-                     core))
-                 (finally (sc/close! w)))]
-      (is (not (.containsKey cache core)) "dropped when the segment's core closed"))))
+          bytes-before (NestedQuery/cachedBitSetBytes)
+          id (try
+               (seed-threads! w seed-threads)
+               (sc/commit! w)
+               (with-open [r (sc/snapshot w)]
+                 (let [leaves (.leaves r)
+                       ^LeafReaderContext ctx (first leaves)
+                       filter-bits #(.getBitSet (NestedQuery/parentFilter %) ctx)
+                       ^BitSet comments (filter-bits "comments")]
+                   (is (= 1 (count leaves)) "precondition: one segment")
+                   (is (= 6 (.cardinality comments)) "t1 2, t2 2, t3 1, t4 1")
+                   (is (identical? comments (filter-bits "comments"))
+                       "computed once, whichever instance asks")
+                   (is (contains? (NestedQuery/cachedSegmentIds) (segment-id ctx)))
+                   (is (= (+ bytes-before (.ramBytesUsed comments)) (NestedQuery/cachedBitSetBytes))
+                       "precondition: the comments' bitset is all that is cached")
+                   (is (every? nil? (map #(filter-bits (str "nosuch" %)) (range 100))))
+                   (is (= (+ bytes-before (.ramBytesUsed comments)) (NestedQuery/cachedBitSetBytes))
+                       "a path with no documents in the segment is not kept")
+                   (is (= ["t1" "t2"] (search-ids w (replies-by "bob"))))
+                   (segment-id ctx)))
+               (finally (sc/close! w)))]
+      (is (not (contains? (NestedQuery/cachedSegmentIds) id))
+          "dropped when the segment's last core closed")
+      (is (= bytes-before (NestedQuery/cachedBitSetBytes))))))
 
 ;; --- Writes on multi-level blocks ---
 
@@ -3144,3 +3155,422 @@
                                     (sc/candidate-page snap q {:page-size 1
                                                                :after recorded-filtered}))))))
         (finally (sc/close! w))))))
+
+;; =============================================================================
+;; Parents bitsets, shared by segment
+;; =============================================================================
+
+(defn- core-key [^LeafReaderContext ctx]
+  (.getKey (.getCoreCacheHelper (.reader ctx))))
+
+(defn- by-segment
+  "`reader`'s leaves by segment id."
+  [^IndexReader reader]
+  (into {} (map (juxt segment-id identity)) (.leaves reader)))
+
+(defn- last-generation [w]
+  (apply max (map :generation (sc/list-snapshots w))))
+
+(def ^:private parent-filters
+  "The parents filters that queries on `seed-threads` use, by level."
+  [["roots" sc/roots-bitset]
+   ["comments" (NestedQuery/parentFilter "comments")]
+   ["comments.replies" (NestedQuery/parentFilter "comments.replies")]])
+
+(defn- bits-of ^BitSet [^BitSetProducer filter ^LeafReaderContext ctx]
+  (.getBitSet filter ctx))
+
+(defn- set-bits
+  "The documents `bits` holds, in order; nil for no bitset."
+  [^BitSet bits]
+  (when bits
+    (loop [doc (if (pos? (.length bits)) (.nextSetBit bits 0) DocIdSetIterator/NO_MORE_DOCS)
+           acc []]
+      (if (= DocIdSetIterator/NO_MORE_DOCS doc)
+        acc
+        (recur (if (< (inc doc) (.length bits))
+                 (.nextSetBit bits (inc doc))
+                 DocIdSetIterator/NO_MORE_DOCS)
+               (conj acc doc))))))
+
+(defn- reference-bits
+  "What the parents filter of `level` must hold for `ctx`, from a fresh
+  QueryBitSetProducer: computed for this core alone and shared with nothing."
+  [level ^LeafReaderContext ctx]
+  (set-bits (.getBitSet (QueryBitSetProducer. (if (= "roots" level)
+                                                sc/roots-query
+                                                (TermQuery. (Term. sc/nested-path-field
+                                                                   ^String level))))
+                        ctx)))
+
+(defn- assert-shared
+  "Every parents filter gives `ctxs`, leaves of one segment, ONE bitset, and
+  it holds what that segment's must."
+  [ctxs]
+  (doseq [[level filter] parent-filters]
+    (testing level
+      (let [bits (map #(bits-of filter %) ctxs)]
+        (is (some? (first bits)))
+        (is (every? #(identical? (first bits) %) bits))
+        (is (= (reference-bits level (first ctxs)) (set-bits (first bits))))))))
+
+(deftest parents-bitsets-are-shared-by-every-reader-of-a-segment
+  (testing "two disk forks open cores of their own over the segment they
+            share, and get one bitset of each level for it; each fork's own
+            segment gets its own"
+    (let [main (sc/create-index (under "idx") "main")]
+      (try
+        (seed-threads! main seed-threads)
+        (sc/commit! main)
+        (let [exp (sc/fork main "exp")]
+          (try
+            (seed-threads! main [["m1" [["gus" "hal"]]]])
+            (sc/commit! main)
+            (seed-threads! exp [["e1" [["ivy" "jon"]]]])
+            (sc/commit! exp)
+            (with-open [on-main (sc/snapshot main)
+                        on-exp (sc/snapshot exp)]
+              (let [main-segments (by-segment on-main)
+                    exp-segments (by-segment on-exp)
+                    shared (filterv exp-segments (keys main-segments))
+                    [own-main] (remove exp-segments (keys main-segments))
+                    [own-exp] (remove main-segments (keys exp-segments))]
+                (is (= 1 (count shared)) "precondition: the seed's segment is on both")
+                (is (= 2 (count main-segments) (count exp-segments))
+                    "precondition: and one segment of its own on each")
+                (let [ctxs [(main-segments (first shared)) (exp-segments (first shared))]]
+                  (is (not (identical? (core-key (first ctxs)) (core-key (second ctxs))))
+                      "precondition: separate cores, which Lucene caches apart")
+                  (assert-shared ctxs))
+                (doseq [[level filter] parent-filters
+                        :let [main-bits (bits-of filter (main-segments own-main))
+                              exp-bits (bits-of filter (exp-segments own-exp))]]
+                  (testing level
+                    (is (not (identical? main-bits exp-bits)))
+                    (is (= (reference-bits level (main-segments own-main)) (set-bits main-bits)))
+                    (is (= (reference-bits level (exp-segments own-exp)) (set-bits exp-bits)))))
+                (testing "an unrelated index's segment of the same name is not this one"
+                  (let [other (sc/create-index (under "other") "main")]
+                    (try
+                      (seed-threads! other [["o1" [["kim" "lea" "max"] ["ned"]]]])
+                      (sc/commit! other)
+                      (with-open [on-other (sc/snapshot other)]
+                        (let [^LeafReaderContext seed-ctx (main-segments (first shared))
+                              ^LeafReaderContext other-ctx (first (.leaves on-other))]
+                          (is (= (.getSegmentName ^SegmentReader (.reader seed-ctx))
+                                 (.getSegmentName ^SegmentReader (.reader other-ctx)))
+                              "precondition: the same name")
+                          (doseq [[level filter] parent-filters
+                                  :let [other-bits (bits-of filter other-ctx)]]
+                            (testing level
+                              (is (not (identical? (bits-of filter seed-ctx) other-bits)))
+                              (is (= (reference-bits level other-ctx) (set-bits other-bits)))))))
+                      (finally (sc/close! other)))))
+                (doseq [[w reader replier expected] [[main on-main "bob" ["t1" "t2"]]
+                                                     [main on-main "hal" ["m1"]]
+                                                     [main on-main "jon" []]
+                                                     [exp on-exp "bob" ["t1" "t2"]]
+                                                     [exp on-exp "hal" []]
+                                                     [exp on-exp "jon" ["e1"]]]]
+                  (is (= expected (ids (sc/search w (replies-by replier)
+                                                  {:reader reader :limit 100})))))))
+            (finally (sc/close! exp))))
+        (finally (sc/close! main)))))
+  (testing "store snapshots at two addresses, and one through another cache,
+            share the bitsets of the segment they have in common"
+    (let [s (store-at (under "store"))
+          w (sc/open-store-index s (under "cache") "main")]
+      (try
+        (seed-threads! w seed-threads)
+        (sc/commit! w "seed")
+        (let [seed-address (sc/snapshot-address w)]
+          (seed-threads! w [["t5" [["kim" "bob"]]]])
+          (sc/commit! w "t5")
+          (with-open [seeded (sc/open-store-snapshot s (under "cache") seed-address)
+                      grown (sc/open-store-snapshot s (under "cache") (sc/snapshot-address w))
+                      elsewhere (sc/open-store-snapshot s (under "cache-2") seed-address)]
+            (let [[on-seeded on-grown on-elsewhere] (map (comp by-segment :reader)
+                                                         [seeded grown elsewhere])
+                  [id] (keys on-seeded)]
+              (is (= 1 (count on-seeded) (count on-elsewhere)))
+              (is (= 2 (count on-grown)) "precondition: t5 went to a segment of its own")
+              (is (= (set (keys on-seeded)) (set (keys on-elsewhere))))
+              (assert-shared [(on-seeded id) (on-grown id) (on-elsewhere id)])
+              (is (= ["t1" "t2"] (ids (sc/search-store-snapshot seeded (replies-by "bob")))))
+              (is (= ["t1" "t2" "t5"] (ids (sc/search-store-snapshot grown (replies-by "bob")))))
+              (is (= ["t1" "t2"] (ids (sc/search-store-snapshot elsewhere (replies-by "bob"))))))))
+        (finally (sc/close! w))))))
+
+(deftest a-block-deleted-on-one-fork-leaves-both-the-bitset
+  (testing "the bitsets hold deleted documents, so fork a's delete changes its
+            live docs and not the bitsets it shares with fork b, and each
+            answers for its own live docs; a merge on a then reads a new
+            segment, and b keeps the old one's bitsets"
+    (let [main (sc/create-index (under "idx") "main")]
+      (try
+        (seed-threads! main seed-threads)
+        (sc/commit! main)
+        (let [a (sc/fork main "a")
+              b (sc/fork main "b")
+              answers! (fn [label a-roots]
+                         (testing label
+                           (is (= ["t1"] (search-ids a (replies-by "bob"))))
+                           (is (= [] (search-ids a (comment-replied "carol" "bob"))))
+                           (is (= a-roots (search-ids a :all)))
+                           (is (= ["t1" "t2"] (search-ids b (replies-by "bob"))))
+                           (is (= ["t2"] (search-ids b (comment-replied "carol" "bob"))))
+                           (is (= ["t1" "t2" "t3" "t4"] (search-ids b :all)))))]
+          (try
+            (sc/delete-docs a "id" "t2")
+            (sc/commit! a)
+            (assert-writer-blocks-intact a)
+            (with-open [on-b (sc/snapshot b)]
+              (let [[[seed-id b-ctx]] (seq (by-segment on-b))]
+                (with-open [on-a (sc/snapshot a)]
+                  (let [a-ctx ((by-segment on-a) seed-id)]
+                    (is (= [seed-id] (keys (by-segment on-a)))
+                        "precondition: a reads the shared segment")
+                    (is (= 5 (.numDeletedDocs (.reader ^LeafReaderContext a-ctx)))
+                        "precondition: t2's block is deleted on a")
+                    (is (zero? (.numDeletedDocs (.reader ^LeafReaderContext b-ctx))))
+                    (assert-shared [a-ctx b-ctx])
+                    (answers! "before the merge" ["t1" "t3" "t4"])))
+                ;; A segment of a's own, without which no merge takes the shared one.
+                (seed-threads! a [["a1" [["gus" "hal"]]]])
+                (sc/commit! a)
+                (.forceMerge (sc/->writer a) 1)
+                (sc/commit! a)
+                (with-open [on-a (sc/snapshot a)
+                            fresh-b (sc/open-reader-at b (last-generation b))]
+                  (assert-blocks-intact on-a)
+                  (is (= 1 (count (.leaves on-a))))
+                  (is (not (contains? (by-segment on-a) seed-id))
+                      "precondition: a merged the shared segment away")
+                  (answers! "after the merge" ["a1" "t1" "t3" "t4"])
+                  (assert-shared [b-ctx ((by-segment fresh-b) seed-id)]))))
+            (finally (sc/close! a)
+                     (sc/close! b))))
+        (finally (sc/close! main))))))
+
+(deftest parents-bitsets-go-with-the-last-reader-of-their-segment
+  (let [s (store-at (under "store"))
+        w (sc/open-store-index s (under "cache") "main")
+        disk (sc/create-index (under "idx") "main")
+        segments-before (NestedQuery/cachedSegments)
+        bytes-before (NestedQuery/cachedBitSetBytes)
+        seen (atom #{})
+        cached? #(contains? (NestedQuery/cachedSegmentIds) %)]
+    (try
+      (doseq [x [w disk]]
+        (seed-threads! x seed-threads)
+        (sc/commit! x "seed"))
+      (let [seeded [(sc/snapshot-address w) (last-generation disk)]]
+        (doseq [x [w disk]]
+          (seed-threads! x [["t5" [["kim" "bob"]]]])
+          (sc/commit! x "t5"))
+        (let [grown [(sc/snapshot-address w) (last-generation disk)]
+              ;; [open search expected] — each open has cores of its own.
+              kinds (vec (for [[[address generation] expected] [[seeded ["t1" "t2"]]
+                                                                [grown ["t1" "t2" "t5"]]]
+                               kind [:store :disk]]
+                           (if (= :store kind)
+                             [#(sc/open-store-snapshot s (under "cache") address)
+                              #(sc/search-store-snapshot % (replies-by "bob" {:inner-hits true}))
+                              expected]
+                             [#(sc/open-reader-at disk generation)
+                              #(sc/search disk (replies-by "bob" {:inner-hits true}) {:reader %})
+                              expected])))]
+          (testing "precondition: writing cached nothing"
+            (is (= segments-before (NestedQuery/cachedSegments))))
+          (testing "a hundred readers and store snapshots, each with cores of
+                    its own, opened, searched and closed in turn: while one is
+                    open its segments' bitsets are cached, and once it closes
+                    nothing of them is left"
+            (dotimes [i 100]
+              (let [[open search expected] (kinds (mod i (count kinds)))
+                    resource (open)
+                    reader (if (instance? IndexReader resource) resource (:reader resource))
+                    segments (map segment-id (.leaves ^IndexReader reader))]
+                (try
+                  (let [results (search resource)]
+                    (is (= expected (ids results)))
+                    (is (every? #(= 1 (get-in % [:inner-hits "comments.replies" :total])) results)))
+                  (is (every? cached? segments))
+                  (swap! seen into segments)
+                  (finally (.close ^java.io.Closeable resource)))
+                (is (not-any? cached? segments))))
+            (is (= 4 (count @seen)) "precondition: a seed and a t5 segment in each index"))
+          (testing "an entry lives while ANY reader of its segment is open"
+            (with-open [first-reader (sc/open-reader-at disk (second grown))
+                        second-reader (sc/open-reader-at disk (second grown))]
+              (let [[first-ctx second-ctx] (map #(first (.leaves ^IndexReader %))
+                                                [first-reader second-reader])
+                    roots (bits-of sc/roots-bitset first-ctx)]
+                (is (identical? roots (bits-of sc/roots-bitset second-ctx)))
+                (.close first-reader)
+                (is (cached? (segment-id second-ctx)) "the other reader still holds it")
+                (is (identical? roots (bits-of sc/roots-bitset second-ctx)))
+                (.close second-reader)
+                (is (not (cached? (segment-id second-ctx)))))))
+          (testing "a reader that closed before asking leaves nothing behind:
+                    its core's closed listener would never run, so the core
+                    must not join an entry"
+            (let [^IndexReader reader (sc/open-reader-at disk (second grown))
+                  ctx (first (.leaves reader))]
+              (.close reader)
+              (is (thrown? AlreadyClosedException (bits-of sc/roots-bitset ctx)))
+              (is (not (cached? (segment-id ctx))))))))
+      (finally (sc/close! w)
+               (sc/close! disk)))
+    (is (not-any? cached? @seen))
+    (is (= segments-before (NestedQuery/cachedSegments)))
+    (is (= bytes-before (NestedQuery/cachedBitSetBytes)))))
+
+(defn- hiding-paths
+  "`leaf` behind a wrapper that hides every nested path, so that all its
+  documents read as roots: a FilterLeafReader that changes what its segment
+  shows, and so, as Lucene asks of one, has no cache key of its own."
+  ^LeafReader [^LeafReader leaf]
+  (proxy [FilterLeafReader] [leaf]
+    (terms [field]
+      (when-not (= sc/nested-path-field field)
+        (.terms leaf ^String field)))
+    (getCoreCacheHelper [] nil)
+    (getReaderCacheHelper [] nil)))
+
+(def ^:private never-time-out
+  (reify QueryTimeout
+    (shouldExit [_] false)))
+
+(deftest a-wrapped-reader-keeps-its-bitsets-apart-from-its-segments
+  (let [w (sc/create-index (under "idx") "main")
+        segments-before (NestedQuery/cachedSegments)]
+    (try
+      (seed-threads! w seed-threads)
+      (sc/commit! w)
+      (doseq [wrapper-first? [true false]]
+        (testing (str "a wrapper that changes what its segment shows sees its own view, "
+                      "asked " (if wrapper-first? "before" "after") " the segment, and the "
+                      "segment's bitsets stay right")
+          (with-open [r (sc/open-reader-at w (last-generation w))]
+            (let [ctx (first (.leaves r))
+                  wrapped (hiding-paths (.reader ^LeafReaderContext ctx))
+                  wrapped-ctx (.getContext wrapped)
+                  every-doc (vec (range (.maxDoc wrapped)))
+                  wrapper! (fn []
+                             (is (= every-doc (set-bits (bits-of sc/roots-bitset wrapped-ctx)))
+                                 "every document a root, as the wrapper shows them")
+                             (is (nil? (bits-of (NestedQuery/parentFilter "comments") wrapped-ctx)))
+                             (is (zero? (.count (IndexSearcher. wrapped) (replies-by "bob"))))
+                             (is (= (count every-doc)
+                                    (.count (IndexSearcher. wrapped) sc/roots-query))))
+                  segment! (fn []
+                             (assert-shared [ctx])
+                             (is (= ["t1" "t2"] (ids (sc/search w (replies-by "bob")
+                                                                {:reader r :limit 100})))))]
+              (if wrapper-first?
+                (do (wrapper!) (segment!))
+                (do (segment!) (wrapper!)))
+              (is (not (identical? (bits-of sc/roots-bitset wrapped-ctx)
+                                   (bits-of sc/roots-bitset wrapped-ctx)))
+                  "without a cache key, never cached")))))
+      (testing "a wrapper that keeps its segment's core key, as
+                ExitableDirectoryReader's leaves do, is cached per core, apart
+                from the segment's entry, until it closes"
+        (with-open [r (sc/open-reader-at w (last-generation w))]
+          (let [ctx (first (.leaves r))
+                roots (bits-of sc/roots-bitset ctx)
+                with-segment (NestedQuery/cachedSegments)
+                wrapped (ExitableDirectoryReader/wrap (sc/open-reader-at w (last-generation w))
+                                                      never-time-out)]
+            (try
+              (let [wrapped-ctx (first (.leaves wrapped))]
+                (is (not (instance? SegmentReader (.reader ^LeafReaderContext wrapped-ctx))))
+                (is (= ["t1" "t2"] (ids (sc/search w (replies-by "bob")
+                                                   {:reader wrapped :limit 100}))))
+                (is (= ["t1"] (ids (sc/search w (comment-replied "alice" "bob")
+                                              {:reader wrapped :limit 100}))))
+                (is (= (inc with-segment) (NestedQuery/cachedSegments)) "an entry for its core")
+                (is (identical? (bits-of sc/roots-bitset wrapped-ctx)
+                                (bits-of sc/roots-bitset wrapped-ctx)))
+                (is (not (identical? roots (bits-of sc/roots-bitset wrapped-ctx))))
+                (is (= (set-bits roots) (set-bits (bits-of sc/roots-bitset wrapped-ctx)))))
+              (finally (.close wrapped)))
+            (is (= with-segment (NestedQuery/cachedSegments)) "gone with its core")
+            (is (identical? roots (bits-of sc/roots-bitset ctx)) "the segment's entry untouched"))))
+      (finally (sc/close! w)))
+    (is (= segments-before (NestedQuery/cachedSegments)))))
+
+(defn- wrong-answers
+  "What `queries`, each [query roots inner-hit-offsets], get wrong on
+  `reader`, a reader of `w`: [query roots offsets] for each."
+  [w ^IndexReader reader queries]
+  (vec (for [[q expected expected-offsets] queries
+             :let [results (sc/search w q {:reader reader :limit 100})
+                   offsets (vec (mapcat #(map :offset (get-in % [:inner-hits "comments" :hits]))
+                                        results))]
+             :when (not= [expected expected-offsets] [(ids results) offsets])]
+         [(str q) (ids results) offsets])))
+
+(deftest parents-bitsets-hold-up-under-concurrent-readers-and-merges
+  (testing "readers of three branches opened, searched and closed on four
+            threads, while a fifth writes, deletes blocks, commits and merges
+            on one of them: no errors, every answer right, and nothing cached
+            once all are closed"
+    (let [main (sc/create-index (under "idx") "main")
+          segments-before (NestedQuery/cachedSegments)
+          seen (ConcurrentHashMap/newKeySet)]
+      (try
+        (seed-threads! main seed-threads)
+        (sc/commit! main)
+        (let [forks [(sc/fork main "f1") (sc/fork main "f2")]
+              branches (into [main] forks)
+              generations (mapv last-generation branches)
+              busy (first forks)
+              ;; [query roots inner-hit-offsets]: carol's comment is the
+              ;; second of t1's and of t2's.
+              queries [[(replies-by "bob") ["t1" "t2"] []]
+                       [(comment-replied "alice" "bob") ["t1"] []]
+                       [(sc/nested-query :comments {:term [:comments.author "carol"]}
+                                         {:inner-hits {:size 3}})
+                        ["t1" "t2"] [1 1]]]
+              writer (future
+                       (try
+                         (dotimes [i 60]
+                           (seed-threads! busy [[(str "x" i) [["zed" "yan"] ["yan"]]]])
+                           (when (and (pos? i) (zero? (mod i 3)))
+                             (sc/delete-docs busy "id" (str "x" (dec i))))
+                           (sc/commit! busy)
+                           (when (zero? (mod i 10))
+                             (.forceMerge (sc/->writer busy) 1)
+                             (sc/commit! busy)))
+                         []
+                         (catch Throwable t [(str "writer: " t)])))
+              readers (vec (for [t (range 4)]
+                             (future
+                               (try
+                                 (into []
+                                       (mapcat
+                                        (fn [k]
+                                          (let [i (mod (+ t k) (count branches))
+                                                branch (branches i)
+                                                ^IndexReader reader
+                                                (if (even? k)
+                                                  (sc/snapshot branch)
+                                                  (sc/open-reader-at branch (generations i)))]
+                                            (try
+                                              (doseq [ctx (.leaves reader)]
+                                                (.add seen (segment-id ctx)))
+                                              (wrong-answers branch reader queries)
+                                              (finally (.close reader))))))
+                                       (range 100))
+                                 (catch Throwable e [(str "reader " t ": " e)])))))]
+          (try
+            (is (= [] @writer))
+            (is (= [] (into [] (mapcat deref) readers)))
+            (finally (run! sc/close! forks))))
+        (finally (sc/close! main)))
+      (is (< 10 (count seen)) "precondition: the merges made new segments")
+      (let [cached (NestedQuery/cachedSegmentIds)]
+        (is (not-any? #(contains? cached %) seen)))
+      (is (= segments-before (NestedQuery/cachedSegments))))))
