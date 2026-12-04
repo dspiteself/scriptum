@@ -334,8 +334,9 @@ id breaking the last ones.
 ```
 
 - A spec is `:score` (best first), `:doc-id` (index order), or a map of
-  `:field`, `:type`, `:order` (`:asc`, the default, or `:desc`), `:mode` and
-  `:missing`.
+  `:field`, `:type`, `:order` (`:asc`, the default, or `:desc`), `:mode`,
+  `:missing` and `:nested` (see [Sorting by nested
+  fields](#sorting-by-nested-fields)).
 - **Only numeric fields sort.** A field sort reads doc values, which scriptum
   indexes for `:int`, `:long`, `:float` and `:double` fields only, so `:type`
   is required and names one of those, as the field was indexed. `:string` and
@@ -424,7 +425,8 @@ a nested query must all hold for the same object:
   throws.
 - Existing indexes need no migration: a document without `_nested_path` is a
   root.
-- Not supported yet: sorting by a nested field.
+- Roots sort by their children's fields with `:nested` in a sort spec; see
+  [Sorting by nested fields](#sorting-by-nested-fields).
 
 The whole-block rule exists because a root deleted without its children
 corrupts the index silently. Before a merge, nested queries still return the
@@ -556,6 +558,43 @@ ES's `inner_hits`: which children of each hit matched. Request them with
   unchanged, so `count-store-snapshot` and deletes ignore the request.
   `candidate-page` refuses it: candidates carry no children, so the request
   could only be dropped.
+
+#### Sorting by nested fields
+
+ES's nested sort. With `:nested` in a [sort spec](#sorting), each root sorts by
+the field's values on its children:
+
+```clojure
+;; Posts by their best rating from alice; posts without one last
+(sc/search writer :all
+  {:sort [{:field  "comments.stars" :type :int :order :desc
+           :nested {:path :comments
+                    :filter {:term [:comments.author "alice"]}}}]})
+```
+
+- `:path` names the children and `:filter` (optional, a child-level query as in
+  `nested-query`) narrows them. `:mode` takes the `:min` or `:max` of all their
+  values, by default `:min` for `:asc` and `:max` for `:desc`.
+- A root with no such child, whether it has no children or none that match, has
+  no value and goes where `:missing` says: last by default, in either order.
+- The sort joins to the roots at any depth, as in ES: a `:path` of
+  `comments.replies` sorts each post by all of its replies, under every
+  comment. A nested query inside `:filter` joins to the path's objects, as
+  inside `nested-query`.
+- `:field` must be named under `:path`, `comments.stars` for `comments`;
+  `add-doc` names a child's fields so. A field of objects further down
+  needs their own `:path`: with `:path` `comments`, `comments.replies.stars`
+  is read on the comments, which do not have it. A dotted name could be a
+  comment's own field, so that is not refused.
+- Without `:nested` a sort reads the roots' own field. A field that only
+  children carry has no value on any root, so every root would sort as missing.
+- Not supported: ES's per-level filters (`nested.nested`), `max_children` and
+  a numeric `missing` value, which are refused (`:nested` inside `:nested`,
+  `:max-children`, `:missing 0`), and sorting by ascending score. A deep
+  `:path` without per-level filters reads all of its objects under each root.
+- A sort without `:filter` shares one cached bitset of the path's children per
+  segment. A sort with a `:filter` computes the filter's bitset per segment on
+  each search, and keeps nothing once the search returns.
 
 ### Time Travel
 
@@ -727,7 +766,11 @@ nested query, joined to the roots; nested queries inside `childQuery` are bound
 to `comments` as it is built. `NestedQuery.rootsQuery()`,
 `NestedQuery.rootsFilter()` and `NestedQuery.parentFilter(path)` are the root
 query and the parents filters, which share their per-segment bitsets across
-every use.
+every use. To sort roots by a nested field, give Lucene's
+`ToParentBlockJoinSortField` `rootsFilter()` as its parents filter and
+`parentFilter(path)` as its child filter. Its fourth argument, `order`, is
+not a direction: `true` takes the children's maximum and `false` their
+minimum. Set a missing value too, or roots without children sort as 0.
 
 ## Konserve-Backed Storage
 

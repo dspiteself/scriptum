@@ -31,7 +31,7 @@
             SortedNumericSortField MatchAllDocsQuery KnnFloatVectorQuery
             TopScoreDocCollectorManager]
            [org.apache.lucene.search.join BitSetProducer ParentChildrenBlockJoinQuery
-            QueryBitSetProducer ScoreMode ToChildBlockJoinQuery]
+            QueryBitSetProducer ScoreMode ToChildBlockJoinQuery ToParentBlockJoinSortField]
            [org.apache.lucene.queryparser.classic QueryParser MultiFieldQueryParser]
            [org.apache.lucene.store Directory FSDirectory]
            [org.apache.lucene.util BitSet BytesRef]
@@ -825,7 +825,8 @@
   indexed any other way, it fixes the field's schema so that every later
   nested write on the branch throws.
 
-  Name a child's fields under its path, `<path>.<name>`, as `add-doc` does."
+  Name a child's fields under its path, `<path>.<name>`, as `add-doc` does; a
+  nested sort reads only fields named so."
   [sw docs]
   (let [docs (vec docs)
         paths (mapv nested-path-of docs)]
@@ -1618,6 +1619,12 @@
 ;; StringField and TextField index none. So a spec names its numeric :type,
 ;; which also picks the comparator that decodes those values, and :string and
 ;; :text are refused.
+;;
+;; A :nested spec sorts each root by the values of its children on one path,
+;; through ToParentBlockJoinSortField. As in ES, the sort joins to the ROOTS
+;; whatever the path's depth, so a root's replies two levels down are its
+;; children here too: the roots' parents filter takes every document between
+;; one root and the next, and the path filter picks the replies among them.
 
 (def ^:private sort-types
   "Each sortable :type, as Lucene's SortField type and the bytes per point of
@@ -1644,6 +1651,46 @@
       :float (Float/valueOf (if low? Float/NEGATIVE_INFINITY Float/POSITIVE_INFINITY))
       :double (Double/valueOf (if low? Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY)))))
 
+(defn- nested-sort-children
+  "The children a sort's `:nested` spec reads, the documents on its :path that
+  match its :filter, as the child filter ToParentBlockJoinSortField takes.
+
+  Without a :filter it is the path's `NestedQuery/parentFilter`, whose bitsets
+  are computed once per segment for every search. With one it is a FRESH
+  producer per search. Its cache is keyed by segment core and lives as long as
+  the producer, which is this search, so nothing accumulates however many
+  distinct filters callers send; the cost is the filter's bitset per segment
+  per search, about what running the filter costs. Sharing a producer per filter would need a
+  cache keyed by callers' queries, which grows without bound.
+
+  The filter is a child-level query, as in `nested-query`: over the children's
+  full field names, with nested queries inside it joined to the path's
+  objects, by the same binding and with the same errors.
+
+  `field` must be named under the path, as a child's fields are: one that is
+  not, such as \"stars\" for \"comments.stars\", is on none of the path's
+  objects, and every root would sort as missing without a word."
+  ^BitSetProducer [nested ^String field]
+  (when-not (map? nested)
+    (throw (ex-info "scriptum: a sort's :nested is a map of :path and :filter"
+                    {:nested nested})))
+  (when-let [unknown (seq (remove #{:path :filter} (keys nested)))]
+    (throw (ex-info "scriptum: a sort's :nested takes only :path and :filter"
+                    {:nested nested :unknown (vec unknown)})))
+  (let [{:keys [path filter]} nested
+        path (when (or (string? path) (keyword? path)) (name path))]
+    (when-not (NestedQuery/isValidPath path)
+      (throw (ex-info "scriptum: a sort's :nested :path is non-empty field names joined by \".\""
+                      {:nested nested})))
+    (when-not (.startsWith field (str path "."))
+      (throw (ex-info (str "scriptum: a nested sort's :field is a field of the :path objects,"
+                           " named under the path: \"" path ".<name>\", not \"" field "\"")
+                      {:field field :path path})))
+    (if (nil? filter)
+      (NestedQuery/parentFilter path)
+      (QueryBitSetProducer.
+       (.childLevelQuery (NestedQuery. ^String path (clause->query filter) ScoreMode/None))))))
+
 (defn- field-sort
   "One `{:field ...}` sort spec as {:sort-field :field :type}; see `search`.
 
@@ -1651,10 +1698,10 @@
   refused rather than ignored, as in an :inner-hits request, since a
   misspelled :order or :missing would otherwise sort by its default."
   [spec]
-  (when-let [unknown (seq (remove #{:field :type :order :mode :missing} (keys spec)))]
-    (throw (ex-info "scriptum: a sort spec takes only :field, :type, :order, :mode and :missing"
+  (when-let [unknown (seq (remove #{:field :type :order :mode :missing :nested} (keys spec)))]
+    (throw (ex-info "scriptum: a sort spec takes only :field, :type, :order, :mode, :missing and :nested"
                     {:spec spec :unknown (vec unknown)})))
-  (let [{:keys [field type]} spec
+  (let [{:keys [field type nested]} spec
         order (or (:order spec) :asc)
         missing (or (:missing spec) :last)
         mode (or (:mode spec) (if (= :desc order) :max :min))
@@ -1682,10 +1729,17 @@
     (when-not (#{:first :last} missing)
       (throw (ex-info "scriptum: a sort spec's :missing is :first or :last" {:spec spec})))
     (let [^SortField$Type lucene-type (first (sort-types type))
-          sf (SortedNumericSortField. ^String field lucene-type (boolean reverse?)
-                                      (if (= :max mode)
-                                        SortedNumericSelector$Type/MAX
-                                        SortedNumericSelector$Type/MIN))]
+          sf (if (nil? nested)
+               (SortedNumericSortField. ^String field lucene-type (boolean reverse?)
+                                        (if (= :max mode)
+                                          SortedNumericSelector$Type/MAX
+                                          SortedNumericSelector$Type/MIN))
+               ;; The fourth argument, `order`, is NOT a sort direction: in
+               ;; Lucene 10.3 the comparators read the children through
+               ;; BlockJoinSelector MAX when it is true and MIN when false.
+               (ToParentBlockJoinSortField. ^String field lucene-type (boolean reverse?)
+                                            (= :max mode) (NestedQuery/rootsFilter)
+                                            (nested-sort-children nested field)))]
       (.setMissingValue ^SortField sf (missing-value type missing reverse?))
       {:sort-field sf :field field :type type})))
 
@@ -1718,10 +1772,11 @@
   "Throw unless every field `plan` sorts by is indexed in `reader` as its spec's
   :type says, in each segment that has it.
 
-  Lucene refuses some mismatches itself, but in terms of its own classes, and
-  only once the search reads the field. Points show the width, so :int cannot
-  be told from :float, nor :long from :double. A field no segment holds is not
-  an error: every hit lacks it."
+  Lucene refuses some mismatches itself, in terms of its own classes, and lets
+  others through: a :nested sort reads the children's values without checking
+  their width, so an :int sort of a :long field truncates them without a
+  word. Points show the width, so :int cannot be told from :float, nor :long
+  from :double. A field no segment holds is not an error: every hit lacks it."
   [^IndexReader reader plan]
   (doseq [{:keys [^String field type]} (:fields plan)
           ^LeafReaderContext ctx (.leaves reader)
@@ -1987,15 +2042,35 @@
      :order   :asc       ; or :desc. Default :asc
      :mode    :min       ; which of several values counts: :min or :max.
                          ; Default :min for :asc and :max for :desc, as in ES
-     :missing :last}     ; where hits without a value go, in either order:
+     :missing :last      ; where hits without a value go, in either order:
                          ; :first or :last. Default :last, as in ES
+     :nested  {:path \"comments\" :filter child-query}}
 
   ONLY NUMERIC FIELDS SORT. A sort reads doc values, and scriptum indexes
   them for :int, :long, :float and :double fields only, so :type :string or
   :text is refused. So is a field indexed at another width than :type
   names, when the search finds it; :int cannot be told from :float, nor :long
   from :double, so name the right one. :mode chooses among a multi-valued
-  field's values; ES's :avg, :sum and :median are not supported.
+  field's values, and under :nested among the values of every child it
+  reads; ES's :avg, :sum and :median are not supported.
+
+  NESTED SORT. With :nested, each root sorts by :field on its children on
+  :path that match :filter (default every child on the path), as in ES. A
+  root with no such child has no value and goes where :missing says. The
+  sort joins to the roots at any depth, so a :path of \"comments.replies\"
+  sorts each root by all of its replies. :filter is a child-level query as in
+  `nested-query`: over the children's full field names, with nested queries
+  in it joined to the path's objects. Without :nested a spec reads the root's
+  own field, so one only children carry leaves every root without a value.
+
+  :field is named under :path (\"comments.stars\"), and a field that is not
+  is refused. A field of objects further down needs THEIR :path: under :path
+  \"comments\", \"comments.replies.stars\" is read on the comments, which
+  do not have it. That is not refused, since a dotted name may also be a
+  comment's own field.
+  Not supported: ES's per-level filters (`nested.nested`), :max-children and
+  a numeric :missing, which are refused, and an ascending :score. A deep
+  :path without per-level filters reads all of its objects under each root.
 
   A sorted result also has :sort-values, its value for each spec in order:
   the score as a Float, the doc id as an Integer, and a field's value as the
@@ -2100,9 +2175,9 @@
   `search` without requiring a live branch or writer.
 
   Options are `:limit` (default 10), `:fields` and `:sort`, which orders the
-  results as in `search` and gives each its :sort-values. Nested queries'
-  inner hits come back as from `search`. For complete, resumable candidate
-  enumeration use `candidate-page` instead."
+  results as in `search`, nested sorts included, and gives each its
+  :sort-values. Nested queries' inner hits come back as from `search`. For
+  complete, resumable candidate enumeration use `candidate-page` instead."
   ([snapshot query]
    (search-store-snapshot snapshot query {}))
   ([^StoreSnapshot snapshot query {:keys [limit fields] sort-specs :sort :or {limit 10}}]

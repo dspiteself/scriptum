@@ -102,7 +102,7 @@ public final class NestedQuery extends Query {
    * Per segment core, the documents on each path that has any there: the cache behind every {@link
    * PathFilter}. ONE CACHE FOR ALL PRODUCERS, keyed by core rather than held by a producer per path.
    * A shared {@code QueryBitSetProducer} per path needed a registry that grew with every distinct
-   * path a caller ever sent, and its weak per-core map let
+   * path a caller ever sent, sort paths and inner-hits paths included, and its weak per-core map let
    * go of a closed segment's bitset only when that producer next ran. Here an entry goes when its
    * core closes, the weak key covering a core that closed before its listener was added, and a path
    * with no documents in a segment is never stored. So this holds the open segments' bitsets for
@@ -197,7 +197,7 @@ public final class NestedQuery extends Query {
 
   /**
    * The parents filter for the documents on {@code parentPath}, or {@link #rootsFilter()} when it
-   * is null. Equal for equal paths, so queries built on it are equal too. Whichever
+   * is null. Equal for equal paths, so queries and sorts built on it are equal too. Whichever
    * instance asks, a segment's bitset for a path is computed once and dropped when the segment's
    * core closes.
    *
