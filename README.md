@@ -185,8 +185,8 @@ Scriptum's field types are designed for real-world use cases like email indexing
 
 Field types:
 - `:text` - Analyzed, searchable full-text (default)
-- `:string` - Exact match, non-analyzed
-- `:int`, `:long`, `:float`, `:double` - Numeric fields with range queries and sorting
+- `:string` - Exact match, non-analyzed (not sortable: no doc values)
+- `:int`, `:long`, `:float`, `:double` - Numeric fields with range queries and [sorting](#sorting)
 - `:stored-only` - Store but don't index (for retrieval-only fields)
 - `:vector` - KNN float vector search with configurable similarity
 
@@ -310,6 +310,43 @@ Scriptum provides composable query builders so you don't need to import Lucene c
 
 ;; Returns: [{:field1 "val" :field2 "val" :score 1.0 :doc-id 0} ...]
 ```
+
+#### Sorting
+
+Results come best score first. `:sort` orders them instead, as ES's `sort`
+does: a vector of specs, each breaking the ties of the one before, with the doc
+id breaking the last ones.
+
+```clojure
+;; Newest first; equal dates by score
+(sc/search writer (sc/text-query :body "lucene")
+           {:sort [{:field :date :type :long :order :desc} :score]})
+;; => [{... :doc-id 7 :score 0.42 :sort-values [1717171717000 0.42]} ...]
+```
+
+- A spec is `:score` (best first), `:doc-id` (index order), or a map of
+  `:field`, `:type`, `:order` (`:asc`, the default, or `:desc`), `:mode` and
+  `:missing`.
+- **Only numeric fields sort.** A field sort reads doc values, which scriptum
+  indexes for `:int`, `:long`, `:float` and `:double` fields only, so `:type`
+  is required and names one of those, as the field was indexed. `:string` and
+  `:text` are refused: they have no doc values, so strings cannot be sorted
+  yet. A field indexed at another width than `:type` names (an `:int` sort of
+  a `:long` field) is refused when searched. `:int` and `:float` cannot be told
+  apart, and neither can `:long` and `:double`.
+- `:mode` picks which of a multi-valued field's values counts: `:min` (the
+  default for `:asc`) or `:max` (the default for `:desc`), as in ES. ES's
+  `avg`, `sum` and `median` are not supported.
+- `:missing` puts hits without a value `:last` (the default) or `:first`, in
+  either order.
+- Each result also has `:sort-values`, its value for each spec: the score as a
+  Float, the doc id as an Integer, a field's value as the Integer, Long, Float
+  or Double its `:type` reads. A hit without a value shows what it sorted as,
+  as ES does: the type's minimum or maximum, or -Infinity or Infinity. `:score`
+  is still the query's score.
+- Without `:sort` the search is exactly what it was, with no `:sort-values`.
+  `search-store-snapshot` takes `:sort` too; `candidate-page` keeps its own
+  `:order`.
 
 ### Time Travel
 

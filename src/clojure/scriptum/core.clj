@@ -22,11 +22,12 @@
            [org.apache.lucene.document Document Field$Store TextField StringField
             IntField LongField FloatField DoubleField StoredField
             KnnFloatVectorField]
-           [org.apache.lucene.index DirectoryReader IndexableField Term
-            VectorSimilarityFunction]
+           [org.apache.lucene.index DirectoryReader DocValuesType FieldInfo IndexReader
+            IndexableField LeafReaderContext Term VectorSimilarityFunction]
            [org.apache.lucene.search IndexSearcher Query TermQuery TermInSetQuery PrefixQuery ConstantScoreQuery BooleanQuery
             BooleanQuery$Builder BooleanClause$Occur TopDocs ScoreDoc
-            FieldDoc Sort MatchAllDocsQuery KnnFloatVectorQuery]
+            FieldDoc Sort SortField SortField$Type SortedNumericSelector$Type
+            SortedNumericSortField MatchAllDocsQuery KnnFloatVectorQuery]
            [org.apache.lucene.queryparser.classic QueryParser MultiFieldQueryParser]
            [org.apache.lucene.store Directory FSDirectory]
            [org.apache.lucene.util BytesRef]
@@ -1166,6 +1167,136 @@
         (.add builder lucene-q lucene-occur)))
     (.build builder)))
 
+;; --- Sorting ---
+;;
+;; ES's `sort`, for `search` and `search-store-snapshot`. A field sort reads
+;; doc values, and in scriptum only numeric fields have them: IntField,
+;; LongField, FloatField and DoubleField index SortedNumeric doc values, and
+;; StringField and TextField index none. So a spec names its numeric :type,
+;; which also picks the comparator that decodes those values, and :string and
+;; :text are refused.
+
+(def ^:private sort-types
+  "Each sortable :type, as Lucene's SortField type and the bytes per point of
+  the field scriptum indexes for it."
+  {:int [SortField$Type/INT 4]
+   :long [SortField$Type/LONG 8]
+   :float [SortField$Type/FLOAT 4]
+   :double [SortField$Type/DOUBLE 8]})
+
+(defn- missing-value
+  "The value a hit without one sorts as: the lowest or highest of `type`, as
+  :first or :last and the order require.
+
+  EXPLICIT, because Lucene's numeric default is 0: left unset, a hit without
+  the field sorts among the zeros, between the negative values and the
+  positive ones. The extremes are ES's, -Infinity and Infinity for :float and
+  :double, so a hit that HAS the extreme ties with the missing ones, and the
+  next spec, then the doc id, decides."
+  [type missing reverse?]
+  (let [low? (not= (= :first missing) (boolean reverse?))]
+    (case type
+      :int (Integer/valueOf (if low? Integer/MIN_VALUE Integer/MAX_VALUE))
+      :long (Long/valueOf (if low? Long/MIN_VALUE Long/MAX_VALUE))
+      :float (Float/valueOf (if low? Float/NEGATIVE_INFINITY Float/POSITIVE_INFINITY))
+      :double (Double/valueOf (if low? Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY)))))
+
+(defn- field-sort
+  "One `{:field ...}` sort spec as {:sort-field :field :type}; see `search`.
+
+  Every option is checked here, before a reader is opened. An unknown key is
+  refused rather than ignored, as in an :inner-hits request, since a
+  misspelled :order or :missing would otherwise sort by its default."
+  [spec]
+  (when-let [unknown (seq (remove #{:field :type :order :mode :missing} (keys spec)))]
+    (throw (ex-info "scriptum: a sort spec takes only :field, :type, :order, :mode and :missing"
+                    {:spec spec :unknown (vec unknown)})))
+  (let [{:keys [field type]} spec
+        order (or (:order spec) :asc)
+        missing (or (:missing spec) :last)
+        mode (or (:mode spec) (if (= :desc order) :max :min))
+        field (when (or (string? field) (keyword? field)) (name field))
+        reverse? (= :desc order)]
+    (when-not (seq field)
+      (throw (ex-info "scriptum: a sort spec's :field is a non-empty string or keyword"
+                      {:spec spec})))
+    (when-not (contains? sort-types type)
+      (throw (ex-info (if (#{:string :text} type)
+                        (str "scriptum: cannot sort by a " type " field: sorting reads doc values,"
+                             " and scriptum indexes them only for :int, :long, :float and :double"
+                             " fields")
+                        (str "scriptum: a sort spec's :type is required, one of :int, :long, :float"
+                             " or :double: the type the field is indexed as, whose doc values the"
+                             " sort reads"))
+                      {:spec spec :type type})))
+    (when-not (#{:asc :desc} order)
+      (throw (ex-info "scriptum: a sort spec's :order is :asc or :desc" {:spec spec})))
+    (when-not (#{:min :max} mode)
+      (throw (ex-info (if (#{:avg :sum :median} mode)
+                        (str "scriptum: sort :mode " mode " is not supported; use :min or :max")
+                        "scriptum: a sort spec's :mode is :min or :max")
+                      {:spec spec :mode mode})))
+    (when-not (#{:first :last} missing)
+      (throw (ex-info "scriptum: a sort spec's :missing is :first or :last" {:spec spec})))
+    (let [^SortField$Type lucene-type (first (sort-types type))
+          sf (SortedNumericSortField. ^String field lucene-type (boolean reverse?)
+                                      (if (= :max mode)
+                                        SortedNumericSelector$Type/MAX
+                                        SortedNumericSelector$Type/MIN))]
+      (.setMissingValue ^SortField sf (missing-value type missing reverse?))
+      {:sort-field sf :field field :type type})))
+
+(defn- sort-plan
+  "The `:sort` option of a search as {:sort Sort :fields [{:field :type}]},
+  or nil for no sort, which leaves the search exactly as it was.
+
+  Built before a reader is opened, so a malformed spec opens nothing."
+  [specs]
+  (cond
+    (nil? specs) nil
+    (not (sequential? specs))
+    (throw (ex-info "scriptum: :sort is a vector of sort specs" {:sort specs}))
+    (empty? specs) nil
+    :else
+    (let [parts (mapv (fn [spec]
+                        (cond
+                          (= :score spec) {:sort-field SortField/FIELD_SCORE}
+                          (= :doc-id spec) {:sort-field SortField/FIELD_DOC}
+                          (map? spec) (field-sort spec)
+                          :else (throw (ex-info (str "scriptum: a sort spec is :score, :doc-id"
+                                                     " or a {:field ... :type ...} map")
+                                                {:spec spec}))))
+                      specs)]
+      {:sort (Sort. ^"[Lorg.apache.lucene.search.SortField;"
+              (into-array SortField (map :sort-field parts)))
+       :fields (filterv :field parts)})))
+
+(defn- check-sort-fields!
+  "Throw unless every field `plan` sorts by is indexed in `reader` as its spec's
+  :type says, in each segment that has it.
+
+  Lucene refuses some mismatches itself, but in terms of its own classes, and
+  only once the search reads the field. Points show the width, so :int cannot
+  be told from :float, nor :long from :double. A field no segment holds is not
+  an error: every hit lacks it."
+  [^IndexReader reader plan]
+  (doseq [{:keys [^String field type]} (:fields plan)
+          ^LeafReaderContext ctx (.leaves reader)
+          :let [^FieldInfo info (.fieldInfo (.getFieldInfos (.reader ctx)) field)]
+          :when info]
+    (let [doc-values (.getDocValuesType info)
+          width (second (sort-types type))]
+      (when-not (or (= DocValuesType/SORTED_NUMERIC doc-values)
+                    (= DocValuesType/NUMERIC doc-values))
+        (throw (ex-info (str "scriptum: cannot sort by \"" field "\": it has no numeric doc values,"
+                             " which only :int, :long, :float and :double fields have")
+                        {:field field :type type :doc-values (str doc-values)})))
+      (when (and (pos? (.getPointDimensionCount info))
+                 (not= width (.getPointNumBytes info)))
+        (throw (ex-info (str "scriptum: \"" field "\" holds " (.getPointNumBytes info)
+                             "-byte numbers, so it cannot be sorted as " type)
+                        {:field field :type type :bytes (.getPointNumBytes info)}))))))
+
 ;; --- Search ---
 
 (defn- ->query
@@ -1213,6 +1344,22 @@
                      :score (.-score sd))))
           hits)))
 
+(defn- top-results
+  "The best `limit` hits of `q` as result maps: by score, or by the sort of
+  `plan` (`sort-plan`), each then with its :sort-values.
+
+  Without a sort, exactly the search `search` has always run. With one, scores
+  are still computed for the hits, so :score keeps its meaning whatever the
+  sort; a field sort alone would leave it NaN."
+  [^IndexSearcher searcher ^Query q limit plan fields]
+  (if-let [^Sort sort (:sort plan)]
+    (let [hits (.-scoreDocs (.search searcher q (int limit) sort true))]
+      (mapv (fn [result ^FieldDoc hit]
+              (assoc result :sort-values (vec (.-fields hit))))
+            (hits->results searcher hits fields)
+            hits))
+    (hits->results searcher (.-scoreDocs (.search searcher q (int limit))) fields)))
+
 (defn search
   "Search a branch. Returns a vector of maps with :doc-id, :score, and field values.
 
@@ -1221,9 +1368,39 @@
     - A map {:term [field value]} for a term query
     - A string (matches all documents containing this term in any field)
 
+  SORT. Results come best score first, then in index order, unless :sort
+  names an order: a vector of specs, each breaking the ties of the one before
+  it, with the doc id breaking the last ones, as ES's `sort`.
+
+    :score   - by score, best first
+    :doc-id  - by doc id, i.e. index order
+    {:field   \"price\"   ; string or keyword
+     :type    :long      ; REQUIRED: :int, :long, :float or :double, as indexed
+     :order   :asc       ; or :desc. Default :asc
+     :mode    :min       ; which of several values counts: :min or :max.
+                         ; Default :min for :asc and :max for :desc, as in ES
+     :missing :last}     ; where hits without a value go, in either order:
+                         ; :first or :last. Default :last, as in ES
+
+  ONLY NUMERIC FIELDS SORT. A sort reads doc values, and scriptum indexes
+  them for :int, :long, :float and :double fields only, so :type :string or
+  :text is refused. So is a field indexed at another width than :type
+  names, when the search finds it; :int cannot be told from :float, nor :long
+  from :double, so name the right one. :mode chooses among a multi-valued
+  field's values; ES's :avg, :sum and :median are not supported.
+
+  A sorted result also has :sort-values, its value for each spec in order:
+  the score as a Float, the doc id as an Integer, and a field's value as the
+  Integer, Long, Float or Double its :type reads. A hit without a value shows
+  the value it sorted as, as ES does: the type's minimum or maximum, and
+  -Infinity or Infinity for :float and :double. :score is still the query's
+  score. Without :sort, or with an empty one, the results are exactly what
+  they would be otherwise, with no :sort-values.
+
   Options:
     :limit - max results (default 10)
     :fields - fields to retrieve (default: all stored fields)
+    :sort - how to order results (default: by score); see above
     :reader - search THIS reader instead of opening one (see below)
 
   BY DEFAULT THIS OPENS A FRESH NRT READER, so it reflects the writer's state
@@ -1254,16 +1431,17 @@
   was 1.05-3.5x on a mixed query load, which is a poor price for those."
   ([sw query]
    (search sw query {}))
-  ([sw query {:keys [limit fields reader] :or {limit 10}}]
+  ([sw query {:keys [limit fields reader] sort-specs :sort :or {limit 10}}]
    (let [^BranchIndexWriter writer (->writer sw)
+         ;; Before a reader is opened for a sort that is refused.
+         plan (sort-plan sort-specs)
          own-reader? (nil? reader)
          ^DirectoryReader reader (or reader (.openReader writer))]
      (try
+       (check-sort-fields! reader plan)
        (let [searcher (IndexSearcher. reader)
-             q (->query reader query)
-             top-docs (.search searcher q (int limit))
-             hits (.-scoreDocs top-docs)]
-         (hits->results searcher hits fields))
+             q (->query reader query)]
+         (top-results searcher q limit plan fields))
        ;; Close only what we opened. A caller-supplied reader outlives this
        ;; call by design — that is the whole point of passing one.
        (finally
@@ -1311,15 +1489,17 @@
   "Search an immutable `StoreSnapshot`, returning the same result vector as
   `search` without requiring a live branch or writer.
 
-  Options are `:limit` (default 10) and `:fields`. For complete, resumable
-  candidate enumeration use `candidate-page` instead."
+  Options are `:limit` (default 10), `:fields` and `:sort`, which orders the
+  results as in `search` and gives each its :sort-values. For complete,
+  resumable candidate enumeration use `candidate-page` instead."
   ([snapshot query]
    (search-store-snapshot snapshot query {}))
-  ([^StoreSnapshot snapshot query {:keys [limit fields] :or {limit 10}}]
-   (let [^DirectoryReader reader (:reader snapshot)
-         searcher (IndexSearcher. reader)
-         top-docs (.search searcher (->query reader query) (int limit))]
-     (hits->results searcher (.-scoreDocs top-docs) fields))))
+  ([^StoreSnapshot snapshot query {:keys [limit fields] sort-specs :sort :or {limit 10}}]
+   (let [plan (sort-plan sort-specs)
+         ^DirectoryReader reader (:reader snapshot)
+         searcher (IndexSearcher. reader)]
+     (check-sort-fields! reader plan)
+     (top-results searcher (->query reader query) limit plan fields))))
 
 (defn count-store-snapshot
   "Return the exact number of documents matching `query` in an immutable
